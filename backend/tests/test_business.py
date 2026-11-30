@@ -332,3 +332,161 @@ def test_cross_module_full_chain():
     r9 = client.post(f"/api/review/{review_entry['id']}/actions", json={"action": "提交申报"})
     assert r9.status_code == 200
     assert r9.json()["ok"] is True
+
+
+# ==================== 9. 评级申报缺证续办 ====================
+
+def test_review_submit_opens_deficiency_note():
+    """T22: 查不到已通过考评时开具缺证续办凭据，原案保留草稿"""
+    resp = client.post("/api/review/6/actions", json={"action": "提交申报"})
+    assert resp.status_code == 200
+    data = resp.json()
+    assert data["ok"] is False
+    assert "没有已通过的考核记录" in data["message"]
+    assert "缺证续办凭据" in data["message"]
+
+    review = store.find("review", 6)
+    assert review["status"] == "草稿"  # 申请人保留原案草稿
+    note = review["deficiency"]
+    assert note["凭据编号"] == "QX-REVI-0006"
+    item = next(i for i in note["待办"] if i["assessment_id"] == 6)
+    assert item["状态"] == "待确认"
+    assert "签收确认" in item["需做"]
+
+
+def test_sealed_original_confirm_requires_seal():
+    """T23: 缺章的签收原件不具备独立确认资格，同名件不能借此补证"""
+    resp = client.post("/api/assessment", json={
+        "values": {"考核项目": "同名补考", "参评学员": "王小平", "评分结果": "合格(70分)",
+                    "apprentice_id": 7}
+    })
+    assert resp.json()["ok"] is True
+    aid = resp.json()["entry"]["id"]
+
+    resp2 = client.post(f"/api/assessment/{aid}/actions", json={"action": "签收确认"})
+    assert resp2.json()["ok"] is False
+    assert "章号" in resp2.json()["message"]
+    assert store.find("assessment", aid)["status"] == "草稿"
+
+
+def test_sealed_original_confirm_pushes_basis_back():
+    """T24: 主考持签章原件签收确认后，依据自动交回原申报并继续受理"""
+    client.post("/api/review/6/actions", json={"action": "提交申报"})  # 先开缺证凭据
+    resp = client.post("/api/assessment/6/actions", json={"action": "签收确认"})
+    assert resp.json()["ok"] is True
+    assert "交回" in resp.json()["message"]
+
+    assessment = store.find("assessment", 6)
+    assert assessment["status"] == "已确认"
+    assert assessment["confirm_source"] == "签章原件"
+
+    review = store.find("review", 6)
+    assert review["status"] == "已确认"
+    assert review["deficiency"] is None  # 缺证待办解除
+    assert review["assessment_id"] == 6
+    receipt = review["receipt"]
+    assert receipt["回执编号"] == "SL-REVI-0006"
+    assert receipt["评分版本"] == "v1"
+    assert receipt["确认来源"] == "签章原件"
+
+    # 自动定案后申请人再重试，也不重复受理
+    again = client.post("/api/review/6/actions", json={"action": "重试申报"})
+    assert again.json()["ok"] is True
+    assert "不重复受理" in again.json()["message"]
+    assert store.find("review", 6)["receipt"]["回执编号"] == "SL-REVI-0006"
+
+
+def test_retry_is_idempotent_single_receipt():
+    """T25: 同一原申报重复重试只产生一份受理回执"""
+    client.post("/api/assessment/6/actions", json={"action": "签收确认"})
+    r1 = client.post("/api/review/6/actions", json={"action": "重试申报"})
+    r2 = client.post("/api/review/6/actions", json={"action": "重试申报"})
+    assert r1.json()["ok"] is True
+    assert r2.json()["ok"] is True
+    assert "不重复受理" in r2.json()["message"]
+    assert store.find("review", 6)["receipt"]["回执编号"] == "SL-REVI-0006"
+
+
+def test_same_name_without_assessment_stays_deficient():
+    """T26: 同名但本人无考评的申报仍停在缺证，同名通过不计入"""
+    client.post("/api/assessment/6/actions", json={"action": "签收确认"})  # 王小平(APPR-0006)确认
+    resp = client.post("/api/review/7/actions", json={"action": "提交申报"})  # 同名王小平(APPR-0007)
+    assert resp.json()["ok"] is False
+    assert "同名" in resp.json()["message"]
+    review = store.find("review", 7)
+    assert review["status"] == "草稿"
+    assert review["deficiency"] is not None
+    assert review.get("receipt") is None
+
+
+def test_correction_before_finalization_updates_receipt_version():
+    """T27: 窗口未结案时更正升版，定案回执采用更正后的评分版本"""
+    client.post("/api/assessment/6/actions", json={"action": "签收确认"})  # 此时无缺证凭据，不自动定案
+    resp = client.post("/api/assessment/6/actions", json={"action": "登记更正", "remark": "优秀(93分)"})
+    assert resp.json()["ok"] is True
+    assert "v2" in resp.json()["message"]
+    assert store.find("assessment", 6)["score_version"] == 2
+
+    resp2 = client.post("/api/review/6/actions", json={"action": "提交申报"})
+    assert resp2.json()["ok"] is True
+    receipt = store.find("review", 6)["receipt"]
+    assert receipt["评分版本"] == "v2"
+    assert receipt["采用评分"] == "优秀(93分)"
+
+
+def test_correction_rejected_after_finalization():
+    """T28: 定案后评级窗口已结案，更正不予采纳，回执沿用签发时版本"""
+    client.post("/api/review/6/actions", json={"action": "提交申报"})  # 开缺证
+    client.post("/api/assessment/6/actions", json={"action": "签收确认"})  # 自动定案
+    resp = client.post("/api/assessment/6/actions", json={"action": "登记更正", "remark": "优秀(93分)"})
+    assert resp.json()["ok"] is False
+    assert "已结案" in resp.json()["message"]
+    assert store.find("assessment", 6)["score_version"] == 1
+    assert store.find("review", 6)["receipt"]["评分版本"] == "v1"
+
+
+def test_late_online_receipt_does_not_duplicate():
+    """T29: 线上回执迟到补登：不重复确认、不重复受理"""
+    client.post("/api/review/6/actions", json={"action": "提交申报"})
+    client.post("/api/assessment/6/actions", json={"action": "签收确认"})
+    resp = client.post("/api/assessment/6/actions", json={"action": "确认考评"})  # 线上回执终于到达
+    assert resp.json()["ok"] is True
+    assert "不重复确认" in resp.json()["message"]
+    assessment = store.find("assessment", 6)
+    assert assessment["confirm_source"] == "签章原件"  # 首次确认来源不变
+    review = store.find("review", 6)
+    assert review["receipt"]["回执编号"] == "SL-REVI-0006"
+    assert review["receipt"]["确认来源"] == "签章原件"
+
+
+def test_withdrawn_assessment_cannot_finalize():
+    """T30: 已撤回的考评不能促成定案，缺证说明指出需重新考核"""
+    client.post("/api/apprentice/4/actions", json={"action": "登记学徒"})
+    client.post("/api/assessment/4/actions", json={"action": "撤回记录"})  # 李四的考评撤回
+    resp = client.post("/api/review/5/actions", json={"action": "提交申报"})
+    assert resp.json()["ok"] is False
+    review = store.find("review", 5)
+    assert review["status"] == "草稿"
+    item = next(i for i in review["deficiency"]["待办"] if i["assessment_id"] == 4)
+    assert item["状态"] == "已撤回"
+    assert "不能作为定案依据" in item["需做"]
+
+
+def test_api_created_assessment_infers_result_and_pushes_back():
+    """T31: 接口登记的考评按评分推断结论，签收确认后交回同名者自己的原申报"""
+    client.post("/api/review/7/actions", json={"action": "提交申报"})  # 同名王小平先开缺证
+    resp = client.post("/api/assessment", json={
+        "values": {"考核项目": "青花分水补考", "参评学员": "王小平", "评分结果": "合格(75分)",
+                    "章号": "SEAL-2025-1102", "apprentice_id": 7}
+    })
+    assert resp.json()["ok"] is True
+    aid = resp.json()["entry"]["id"]
+    assert resp.json()["entry"]["result"] == "pass"
+
+    resp2 = client.post(f"/api/assessment/{aid}/actions", json={"action": "签收确认"})
+    assert resp2.json()["ok"] is True
+    assert "交回" in resp2.json()["message"]
+    review = store.find("review", 7)
+    assert review["status"] == "已确认"
+    assert review["receipt"]["assessment_id"] == aid
+    assert review["receipt"]["确认来源"] == "签章原件"

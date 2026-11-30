@@ -18,9 +18,9 @@ class FundingService(BaseModuleService):
     ACTION_RULES = {"核销经费": "已确认", "提交确认": "待确认", "撤回记录": "已撤回"}
     NEGATIVE_ACTIONS = ["撤回记录"]
 
-    def run_action(self, entry_id: int, action: str) -> tuple[dict[str, Any] | None, str]:
+    def run_action(self, entry_id: int, action: str, remark: str | None = None) -> tuple[dict[str, Any] | None, str]:
         with store.edit(self.MODULE):
-            result = self._run_action(entry_id, action)
+            result = self._run_action(entry_id, action, remark)
             if result[0] is None:
                 return result
             entry = result[0]
